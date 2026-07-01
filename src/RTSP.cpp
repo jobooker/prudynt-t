@@ -2,6 +2,7 @@
 #include "BackchannelServerMediaSubsession.hpp"
 #include "GroupsockHelper.hh"
 #include "IMPBackchannel.hpp"
+#include <chrono>
 #include <iomanip>
 #include <stdio.h>
 #include <stdlib.h>
@@ -114,6 +115,32 @@ void RTSP::addSubsession(int chnNr, _stream &stream) {
   delete[] url; // Free the URL string allocated by rtspURL()
 }
 
+// D1 corruption fix (see vault projects/cameras ledger E51-E57): live555 silently
+// drops RTP packets when a client's TCP send buffer fills (EAGAIN), leaving holes
+// inside H.264 frames. Our live555 patch adds (a) a per-TCP-socket send-buffer bump
+// (PRUDYNT_TCP_SNDBUF), (b) a whole-access-unit drop safety-net with an up-front
+// headroom gate (live555_d1AuHeadroom), and (c) a drop notification hook so we can
+// force an IDR and recover within a GOP instead of waiting out the interval.
+extern "C" {
+extern void (*live555_d1DropHook)(unsigned rtpTimestamp);
+extern unsigned live555_d1AuHeadroom;
+}
+
+static void d1DropRequestIDR(unsigned /*rtpTimestamp*/) {
+  // Called from the live555 event loop, once per suppressed access unit.
+  // Rate-limit so a sustained stall can't cause an IDR request storm
+  // (IDRs are large; a storm would deepen the very congestion that caused it).
+  static std::chrono::steady_clock::time_point last{};
+  auto now = std::chrono::steady_clock::now();
+  if (now - last < std::chrono::seconds(2)) return;
+  last = now;
+  for (int chn = 0; chn < NUM_VIDEO_CHANNELS; chn++) {
+    if (global_video[chn] != nullptr && global_video[chn]->running)
+      IMP_Encoder_RequestIDR(chn);
+  }
+  LOG_WARN("D1 safety-net: dropped an access unit (send buffer full); requested IDR");
+}
+
 void RTSP::start() {
   // Initialize RTSP status interface
   if (!RTSPStatus::initialize()) {
@@ -122,6 +149,13 @@ void RTSP::start() {
 
   scheduler = BasicTaskScheduler::createNew();
   env = BasicUsageEnvironment::createNew(*scheduler);
+
+  // D1 fix wiring: enlarge each RTP-over-TCP client socket's send buffer (clamped by
+  // net.core.wmem_max — raised at boot), arm the up-front whole-AU gate at 64KB of
+  // remaining headroom, and register the force-IDR recovery hook.
+  setenv("PRUDYNT_TCP_SNDBUF", std::to_string(cfg->rtsp.send_buffer_size).c_str(), 0);
+  live555_d1AuHeadroom = 65536;
+  live555_d1DropHook = d1DropRequestIDR;
 
   if (cfg->rtsp.auth_required) {
     UserAuthenticationDatabase *auth = new UserAuthenticationDatabase;
