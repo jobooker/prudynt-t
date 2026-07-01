@@ -4,6 +4,8 @@
 #include <cstring>
 #include <iostream>
 #include <type_traits>
+#include <cstdio>   // D1 probe
+#include <ctime>    // D1 probe
 
 #define MODULE "IMPDeviceSource"
 
@@ -80,6 +82,15 @@ void IMPDeviceSource<FrameType, Stream>::deliverFrame0(void *clientData) {
 
 template <typename FrameType, typename Stream>
 void IMPDeviceSource<FrameType, Stream>::deliverFrame() {
+  // --- D1 probe: log EVERY invocation (incl. guard-blocked) + await state ---
+  if constexpr (std::is_same_v<FrameType, H264NALUnit>) {
+    struct timespec _mt;
+    clock_gettime(CLOCK_MONOTONIC, &_mt);
+    fprintf(stderr, "D1CALL mono=%ld.%09ld await=%d qdepth=%zu\n",
+            (long)_mt.tv_sec, (long)_mt.tv_nsec,
+            isCurrentlyAwaitingData() ? 1 : 0, stream->msgChannel->size());
+    fflush(stderr);
+  }
   if (!isCurrentlyAwaitingData()) {
     return;
   }
@@ -181,6 +192,27 @@ void IMPDeviceSource<FrameType, Stream>::deliverFrame() {
         }
       }
       videoLastPtsUs = pts_us;
+    }
+
+    // --- D1 probe: log each frame handed to live555 (before the memcpy into fTo) ---
+    if constexpr (std::is_same_v<FrameType, H264NALUnit>) {
+      static uint32_t _d1seq = 0;
+      uint32_t _h = 2166136261u; // FNV-1a fingerprint of the NAL bytes
+      const uint8_t *_d = &nal.data[0];
+      size_t _n = nal.data.size();
+      for (size_t _i = 0; _i < _n; ++_i) {
+        _h ^= _d[_i];
+        _h *= 16777619u;
+      }
+      struct timespec _mt;
+      clock_gettime(CLOCK_MONOTONIC, &_mt);
+      fprintf(stderr,
+              "D1DELIV seq=%u mono=%ld.%09ld rtpus=%ld kf=%d sz=%zu await=%d "
+              "fTo=%p fnv=%08x\n",
+              _d1seq++, (long)_mt.tv_sec, (long)_mt.tv_nsec,
+              (long)tv_to_us(fPresentationTime), nal.is_keyframe ? 1 : 0, _n,
+              isCurrentlyAwaitingData() ? 1 : 0, (void *)fTo, _h);
+      fflush(stderr);
     }
 
     memcpy(fTo, &nal.data[0], fFrameSize);

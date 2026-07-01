@@ -22,6 +22,11 @@ public:
 
   virtual ~BackchannelServerMediaSubsession();
 
+  // Diagnostic-build stub: thingino-live555's setRequireTag is absent in the
+  // cloned live555 HEAD (version skew). Backchannel/two-way audio is irrelevant
+  // to the D1 video probe, so a no-op keeps the build compiling.
+  void setRequireTag(const char *) {}
+
 protected:
   BackchannelServerMediaSubsession(UsageEnvironment &env,
                                    IMPBackchannelFormat format);

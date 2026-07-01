@@ -180,7 +180,7 @@ prudynt() {
 	-isystem ./3rdparty/install/include/groupsock \
 	-isystem ./3rdparty/install/include/UsageEnvironment \
 	-isystem ./3rdparty/install/include/BasicUsageEnvironment" \
-	LDFLAGS=" -L./3rdparty/install/lib" \
+	LDFLAGS=" -L./3rdparty/install/lib -Wl,--allow-shlib-undefined" \
 	$STRIP_FLAG \
 	-C $PWD all
 
