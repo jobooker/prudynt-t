@@ -71,7 +71,6 @@ LIBS                    = -Wl,-Bdynamic \
                           -l:libalog.so \
                           -l:libsysutils.so \
                           -l:libaudioProcess.so \
-                          -l:libaudioshim.so \
                           -l:libwebsockets.so \
                           -Wl,-Bstatic \
                           -l:libliveMedia.a \

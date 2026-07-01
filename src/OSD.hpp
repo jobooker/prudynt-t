@@ -6,6 +6,9 @@
 #include "schrift.h"
 #include <arpa/inet.h>
 #include <ifaddrs.h>
+// T20 SDK 3.12.0: imp_encoder.h does not self-include imp_common.h
+// (newer SoC SDKs do) — include it first so IMPPayloadType/IMPRect resolve.
+#include <imp/imp_common.h>
 #include <imp/imp_encoder.h>
 #include <imp/imp_osd.h>
 #include <memory>
