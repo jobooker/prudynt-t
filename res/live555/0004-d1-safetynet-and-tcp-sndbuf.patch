@@ -1,0 +1,298 @@
+diff --git a/liveMedia/MultiFramedRTPSink.cpp b/liveMedia/MultiFramedRTPSink.cpp
+index cd48e13..78344d6 100644
+--- a/liveMedia/MultiFramedRTPSink.cpp
++++ b/liveMedia/MultiFramedRTPSink.cpp
+@@ -52,7 +52,8 @@ MultiFramedRTPSink::MultiFramedRTPSink(UsageEnvironment& env,
+   : RTPSink(env, rtpGS, rtpPayloadType, rtpTimestampFrequency,
+ 	    rtpPayloadFormatName, numChannels),
+     fOutBuf(NULL), fCurFragmentationOffset(0), fPreviousFrameEndedFragmentation(False),
+-    fOnSendErrorFunc(NULL), fOnSendErrorData(NULL) {
++    fOnSendErrorFunc(NULL), fOnSendErrorData(NULL),
++    fD1Suppressing(False), fD1SuppressTS(0), fD1PrevTS(0), fD1HavePrevTS(False) {
+   setPacketSizes((RTP_PAYLOAD_PREFERRED_SIZE), (RTP_PAYLOAD_MAX_SIZE));
+ }
+ 
+@@ -364,12 +365,36 @@ Boolean MultiFramedRTPSink::isTooBigForAPacket(unsigned numBytes) const {
+ 
+ #define MAX_UDP_PACKET_SIZE 65536
+ 
++// D1 safety-net: optional hooks, set by the application (e.g. prudynt).
++// live555_d1DropHook fires once per suppressed access unit (so the app can force an
++// IDR to recover fast). live555_d1AuHeadroom (bytes) enables the up-front gate: if a
++// new AU starts while any TCP send buffer has less than this much free space, drop
++// the WHOLE AU cleanly rather than risk losing a fragment mid-frame.
++extern "C" {
++  void (*live555_d1DropHook)(unsigned rtpTimestamp) = NULL;
++  unsigned live555_d1AuHeadroom = 0;
++}
++
+ void MultiFramedRTPSink::sendPacketIfNecessary() {
+   if (fNumFramesUsedSoFar > 0) {
++    // D1 safety-net bookkeeping: detect access-unit boundaries by RTP-timestamp change.
++    Boolean d1NewAU = !fD1HavePrevTS || fCurrentTimestamp != fD1PrevTS;
++    fD1HavePrevTS = True; fD1PrevTS = fCurrentTimestamp;
++    if (fD1Suppressing && d1NewAU) fD1Suppressing = False; // new AU: resume sending
++    if (!fD1Suppressing && d1NewAU && live555_d1AuHeadroom > 0
++	&& fRTPInterface.tcpHeadroomBelow(live555_d1AuHeadroom)) {
++      // Up-front gate: outbox nearly full -> this AU probably can't be sent whole.
++      // Drop ALL of it (clean, detectable loss) instead of part of it (corruption).
++      fD1Suppressing = True; fD1SuppressTS = fCurrentTimestamp;
++      if (live555_d1DropHook != NULL) (*live555_d1DropHook)(fCurrentTimestamp);
++    }
++    Boolean d1SkipSend = fD1Suppressing && fCurrentTimestamp == fD1SuppressTS;
++
+     // Send the packet:
+ #ifdef TEST_LOSS
+     if ((our_random()%10) != 0) // simulate 10% packet loss #####
+ #endif
++    if (!d1SkipSend) {
+       if (fCrypto != NULL) { // Encrypt/tag the data before sending it:
+ #ifndef NO_OPENSSL
+ 	// Hack: Because the MKI + authentication tag at the end of the packet would
+@@ -388,6 +413,9 @@ void MultiFramedRTPSink::sendPacketIfNecessary() {
+ 	  if (!fRTPInterface.sendPacket(packet, newPacketSize)) {
+ 	    // if failure handler has been specified, call it
+ 	    if (fOnSendErrorFunc != NULL) (*fOnSendErrorFunc)(fOnSendErrorData);
++	    // D1 safety-net: a packet of this AU was dropped -> suppress the rest of the AU
++	    fD1Suppressing = True; fD1SuppressTS = fCurrentTimestamp;
++	    if (live555_d1DropHook != NULL) (*live555_d1DropHook)(fCurrentTimestamp);
+ 	  }
+ 	}
+ #endif
+@@ -395,8 +423,15 @@ void MultiFramedRTPSink::sendPacketIfNecessary() {
+ 	if (!fRTPInterface.sendPacket(fOutBuf->packet(), fOutBuf->curPacketSize())) {
+ 	  // if failure handler has been specified, call it
+ 	  if (fOnSendErrorFunc != NULL) (*fOnSendErrorFunc)(fOnSendErrorData);
++	  // D1 safety-net: a packet of this AU was dropped (send-buffer full/EAGAIN) ->
++	  // suppress the REST of this AU so no further partial-frame data hits the wire.
++	  // Sequence numbers keep advancing for suppressed packets, so the receiver sees
++	  // an honest, detectable gap (same as network loss) instead of silent corruption.
++	  fD1Suppressing = True; fD1SuppressTS = fCurrentTimestamp;
++	  if (live555_d1DropHook != NULL) (*live555_d1DropHook)(fCurrentTimestamp);
+ 	}
+       }
++    } // !d1SkipSend
+     ++fPacketCount;
+     fTotalOctetCount += fOutBuf->curPacketSize();
+     fOctetCount += fOutBuf->curPacketSize()
+diff --git a/liveMedia/OnDemandServerMediaSubsession.cpp b/liveMedia/OnDemandServerMediaSubsession.cpp
+index 5dd8fdc..5cf123b 100644
+--- a/liveMedia/OnDemandServerMediaSubsession.cpp
++++ b/liveMedia/OnDemandServerMediaSubsession.cpp
+@@ -248,14 +248,16 @@ void OnDemandServerMediaSubsession::startStream(unsigned clientSessionId,
+   Destinations* destinations
+     = (Destinations*)(fDestinationsHashTable->Lookup((char const*)clientSessionId));
+   if (streamState != NULL) {
+-    streamState->startPlaying(destinations, clientSessionId,
+-			      rtcpRRHandler, rtcpRRHandlerClientData,
+-			      serverRequestAlternativeByteHandler, serverRequestAlternativeByteHandlerClientData);
+     RTPSink* rtpSink = streamState->rtpSink(); // alias
+     if (rtpSink != NULL) {
++      // Capture RTP-Info values before packets can race ahead in startPlaying().
+       rtpSeqNum = rtpSink->currentSeqNo();
+       rtpTimestamp = rtpSink->presetNextTimestamp();
+     }
++
++    streamState->startPlaying(destinations, clientSessionId,
++			      rtcpRRHandler, rtcpRRHandlerClientData,
++			      serverRequestAlternativeByteHandler, serverRequestAlternativeByteHandlerClientData);
+   }
+ }
+ 
+diff --git a/liveMedia/RTPInterface.cpp b/liveMedia/RTPInterface.cpp
+index 997615e..07d70cd 100644
+--- a/liveMedia/RTPInterface.cpp
++++ b/liveMedia/RTPInterface.cpp
+@@ -23,6 +23,11 @@ along with this library; if not, write to the Free Software Foundation, Inc.,
+ #include "RTPInterface.hh"
+ #include <GroupsockHelper.hh>
+ #include <stdio.h>
++#include <stdlib.h>
++#ifdef __linux__
++#include <sys/ioctl.h>
++#include <linux/sockios.h>
++#endif
+ 
+ ////////// Helper Functions - Definition //////////
+ 
+@@ -173,6 +178,19 @@ void RTPInterface::addStreamSocket(int sockNum, unsigned char streamChannelId,
+ 
+   fTCPStreams = new tcpStreamRecord(sockNum, streamChannelId, tlsState, fTCPStreams);
+ 
++  // D1 fix: enlarge THIS socket's send buffer. For RTP-over-TCP the data flows over the
++  // RTSP client socket, not the RTP groupsock — "increaseSendBufferTo(rtpGroupsock)" never
++  // touches it, so with the kernel default (~160KB ≈ one keyframe) the buffer fills during
++  // send-stalls and sendRTPorRTCPPacketOverTCP() silently drops packets on EAGAIN.
++  // (setsockopt is clamped by net.core.wmem_max — raise that at boot too.)
++  {
++    char const* sz = getenv("PRUDYNT_TCP_SNDBUF");
++    if (sz != NULL) {
++      int req = atoi(sz);
++      if (req > 0) increaseSendBufferTo(envir(), sockNum, (unsigned)req);
++    }
++  }
++
+   // Also, make sure this new socket is set up for receiving RTP/RTCP-over-TCP:
+   SocketDescriptor* socketDescriptor = lookupSocketDescriptor(envir(), sockNum, tlsState);
+   socketDescriptor->registerRTPInterface(streamChannelId, this);
+@@ -230,6 +248,25 @@ void RTPInterface::clearServerRequestAlternativeByteHandler(UsageEnvironment& en
+   setServerRequestAlternativeByteHandler(env, socketNum, NULL, NULL);
+ }
+ 
++Boolean RTPInterface::tcpHeadroomBelow(unsigned bytes) {
++  // D1 safety-net helper: True if ANY of our TCP stream sockets has less than "bytes"
++  // of free send-buffer space. Used to drop a whole access unit up-front (clean loss)
++  // instead of losing a fragment mid-frame (corruption). Conservative: getsockopt
++  // reports the kernel-doubled SO_SNDBUF, so treat usable capacity as half of it.
++  if (bytes == 0 || fTCPStreams == NULL) return False;
++#ifdef __linux__
++  for (tcpStreamRecord* s = fTCPStreams; s != NULL; s = s->fNext) {
++    int queued = 0;
++    if (ioctl(s->fStreamSocketNum, SIOCOUTQ, &queued) < 0) continue;
++    int sndbuf = 0;
++    SOCKLEN_T len = sizeof sndbuf;
++    if (getsockopt(s->fStreamSocketNum, SOL_SOCKET, SO_SNDBUF, (char*)&sndbuf, &len) < 0) continue;
++    if ((sndbuf/2) - queued < (int)bytes) return True;
++  }
++#endif
++  return False;
++}
++
+ Boolean RTPInterface::sendPacket(unsigned char* packet, unsigned packetSize) {
+   Boolean success = True; // we'll return False instead if any of the sends fail
+ 
+diff --git a/liveMedia/RTPSink.cpp b/liveMedia/RTPSink.cpp
+index a52d05a..c5f9594 100644
+--- a/liveMedia/RTPSink.cpp
++++ b/liveMedia/RTPSink.cpp
+@@ -133,17 +133,39 @@ char const* RTPSink::auxSDPLine() {
+ }
+ 
+ u_int32_t RTPSink::presetNextTimestamp() {
+-  struct timeval timeNow;
+-  gettimeofday(&timeNow, NULL);
++  // PRUDYNT-T PATCH: For fresh sinks, force a clean session-local start.
++  // For mid-stream joins, advertise the current running timestamp.
++  if (fPacketCount > 0) {
++    return fCurrentTimestamp;
++  }
++
++  // If warmup data touched RTP state before PLAY, discard that stale state so
++  // RTP-Info starts from a predictable origin.
++  if (fCurrentTimestamp != 0
++      || fMostRecentPresentationTime.tv_sec != 0
++      || fMostRecentPresentationTime.tv_usec != 0) {
++    fCurrentTimestamp = 0;
++    resetPresentationTimes();
++  }
++
++  u_int32_t initialOffset = 0;
++  if (strcmp(sdpMediaType(), "audio") == 0) {
++    if (strcmp(rtpPayloadFormatName(), "AAC-hbr") == 0
++        || strcmp(rtpPayloadFormatName(), "MPEG4-GENERIC") == 0) {
++      // AAC-LC advances 1024 samples per packet.
++      initialOffset = 1024;
++    } else if (strcmp(rtpPayloadFormatName(), "OPUS") == 0) {
++      // 20 ms Opus packets advance the RTP clock by 960.
++      initialOffset = 960;
++    }
++  }
+ 
+-  u_int32_t tsNow = convertToRTPTimestamp(timeNow);
+   if (!groupsockBeingUsed().hasMultipleDestinations()) {
+-    // Don't adjust the timestamp stream if we already have another destination ongoing
+-    fTimestampBase = tsNow;
++    fTimestampBase += initialOffset;
+     fNextTimestampHasBeenPreset = True;
+   }
+ 
+-  return tsNow;
++  return fTimestampBase;
+ }
+ 
+ void RTPSink::getTotalBitrate(unsigned& outNumBytes, double& outElapsedTime) {
+@@ -191,8 +213,10 @@ RTPSink::RTPSink(UsageEnvironment& env,
+   fSeqNo = (u_int16_t)our_random();
+   fSSRC = our_random32();
+ 
+-  // PRUDYNT-T PATCH: Use shared timestamp base for A-V sync
+-  // Check for environment variable to use shared timestamp base
++  // PRUDYNT-T PATCH:
++  // Keep RTP timestamp base deterministic by default so startup RTP-Info
++  // never lands near 32-bit wrap boundaries (which confuses some clients).
++  // Allow explicit override via environment for diagnostics.
+   fprintf(stderr, "LIVE555_TIMESTAMP_4_DEBUG: Checking environment variable PRUDYNT_SHARED_TIMESTAMP_BASE\n");
+   char const* sharedTimestampBase = getenv("PRUDYNT_SHARED_TIMESTAMP_BASE");
+   fprintf(stderr, "LIVE555_TIMESTAMP_4_DEBUG: Environment variable value: %s\n", sharedTimestampBase ? sharedTimestampBase : "NULL");
+@@ -200,8 +224,8 @@ RTPSink::RTPSink(UsageEnvironment& env,
+     fTimestampBase = (u_int32_t)strtoul(sharedTimestampBase, NULL, 10);
+     fprintf(stderr, "LIVE555_TIMESTAMP_4_BASE: Using shared timestamp base: %u (0x%08x)\n", fTimestampBase, fTimestampBase);
+   } else {
+-    fTimestampBase = our_random32();
+-    fprintf(stderr, "LIVE555_TIMESTAMP_4_BASE: Using random timestamp base: %u (0x%08x)\n", fTimestampBase, fTimestampBase);
++    fTimestampBase = 0;
++    fprintf(stderr, "LIVE555_TIMESTAMP_4_BASE: Using deterministic timestamp base: %u (0x%08x)\n", fTimestampBase, fTimestampBase);
+   }
+ 
+   fTransmissionStatsDB = new RTPTransmissionStatsDB(*this);
+diff --git a/liveMedia/RTSPServer.cpp b/liveMedia/RTSPServer.cpp
+index 6eeb83a..8a7c539 100644
+--- a/liveMedia/RTSPServer.cpp
++++ b/liveMedia/RTSPServer.cpp
+@@ -660,7 +660,7 @@ void RTSPServer::RTSPClientConnection::handleHTTPCmd_StreamingGET(char const* /*
+ void RTSPServer::RTSPClientConnection::resetRequestBuffer() {
+   ClientConnection::resetRequestBuffer();
+   
+-  fLastCRLF = &fRequestBuffer[-3]; // hack: Ensures that we don't think we have end-of-msg if the data starts with <CR><LF>
++  fLastCRLF = NULL;
+   fBase64RemainderCount = 0;
+ }
+ 
+@@ -765,13 +765,12 @@ void RTSPServer::RTSPClientConnection::handleRequestBytes(int newBytesRead) {
+       fBase64RemainderCount = newBase64RemainderCount;
+     }
+     
+-    unsigned char* tmpPtr = fLastCRLF + 2;
++    unsigned char* tmpPtr = fLastCRLF == NULL ? fRequestBuffer : fLastCRLF + 2;
+     if (fBase64RemainderCount == 0) { // no more Base-64 bytes remain to be read/decoded
+       // Look for the end of the message: <CR><LF><CR><LF>
+-      if (tmpPtr < fRequestBuffer) tmpPtr = fRequestBuffer;
+       while (tmpPtr < &ptr[newBytesRead-1]) {
+ 	if (*tmpPtr == '\r' && *(tmpPtr+1) == '\n') {
+-	  if (tmpPtr - fLastCRLF == 2) { // This is it:
++	  if (fLastCRLF != NULL && tmpPtr - fLastCRLF == 2) { // This is it:
+ 	    endOfMsg = True;
+ 	    break;
+ 	  }
+diff --git a/liveMedia/include/MultiFramedRTPSink.hh b/liveMedia/include/MultiFramedRTPSink.hh
+index fdf9b6f..00628b8 100644
+--- a/liveMedia/include/MultiFramedRTPSink.hh
++++ b/liveMedia/include/MultiFramedRTPSink.hh
+@@ -118,6 +118,14 @@ private:
+ private:
+   OutPacketBuffer* fOutBuf;
+ 
++  // D1 safety-net: if any packet of an access unit can't be sent (EAGAIN drop),
++  // suppress the REST of that AU so no partial frame reaches the wire; also used
++  // by the up-front headroom gate to drop a whole AU cleanly before sending any of it.
++  Boolean fD1Suppressing;
++  u_int32_t fD1SuppressTS;   // RTP timestamp of the AU being suppressed
++  u_int32_t fD1PrevTS;       // RTP timestamp of the previous packet (AU-start detection)
++  Boolean fD1HavePrevTS;
++
+   Boolean fNoFramesLeft;
+   unsigned fNumFramesUsedSoFar;
+   unsigned fCurFragmentationOffset;
+diff --git a/liveMedia/include/RTPInterface.hh b/liveMedia/include/RTPInterface.hh
+index b3cb3f1..0abddb6 100644
+--- a/liveMedia/include/RTPInterface.hh
++++ b/liveMedia/include/RTPInterface.hh
+@@ -58,6 +58,8 @@ public:
+   static void clearServerRequestAlternativeByteHandler(UsageEnvironment& env, int socketNum);
+ 
+   Boolean sendPacket(unsigned char* packet, unsigned packetSize);
++  Boolean tcpHeadroomBelow(unsigned bytes);
++      // D1 safety-net: does any TCP stream socket have < "bytes" of free send-buffer?
+   void startNetworkReading(TaskScheduler::BackgroundHandlerProc*
+                            handlerProc);
+   Boolean handleRead(unsigned char* buffer, unsigned bufferMaxSize,
