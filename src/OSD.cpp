@@ -923,6 +923,11 @@ void OSD::init() {
       snprintf(bps_buf, sizeof(bps_buf), "%5d", osd.stats.bps);
       replace(initialUserText, "%bps", bps_buf);
     }
+    if (initialUserText.find("%resolution") != std::string::npos) {
+      char res_buf[16];
+      snprintf(res_buf, sizeof(res_buf), "%dx%d", stream_width, stream_height);
+      replace(initialUserText, "%resolution", res_buf);
+    }
 
     set_text(&osdUser, &osdUser.rgnAttr, initialUserText.c_str(),
              osd.usertext_position, osd.usertext_rotation,
@@ -1211,6 +1216,12 @@ void OSD::updateDisplayEverySecond() {
           char bps[8];
           snprintf(bps, 8, "%5d", osd.stats.bps);
           replace(usertext, "%bps", bps);
+        }
+
+        if (strstr(osd.usertext_format, "%resolution") != nullptr) {
+          char res[16];
+          snprintf(res, 16, "%dx%d", stream_width, stream_height);
+          replace(usertext, "%resolution", res);
         }
 
         set_text(&osdUser, nullptr, usertext.c_str(), osd.usertext_position,
